@@ -1,243 +1,207 @@
 import json
+import pandas as pd
+import plotly.express as px
 import streamlit as st
-import yfinance as yf
 from groq import Groq
 
-# -----------------------------
-# Page configuration
-# -----------------------------
-st.set_page_config(
-    page_title="Financial Research AI",
-    page_icon="📊",
-    layout="wide",
+from analytics import (
+    VALID_PERIODS,
+    build_normalized_frame,
+    compute_correlation_matrix,
+    compute_metrics,
+    fetch_asset_snapshot,
+    fetch_history,
+    normalize_symbol,
 )
 
+st.set_page_config(page_title="Financial Research AI", page_icon="📊", layout="wide")
 st.title("📊 Financial Research AI")
 st.caption(
-    "An AI-powered research assistant for stocks and cryptocurrency. "
-    "Market data may be delayed and is not investment advice."
+    "Free-tier analytical research assistant for stocks & crypto. "
+    "Data via Yahoo Finance may be delayed; not investment advice."
 )
 
-# -----------------------------
-# Secrets / API client
-# -----------------------------
 api_key = st.secrets.get("GROQ_API_KEY", "")
-
 if not api_key:
-    st.error(
-        "Groq API key is not configured. Add GROQ_API_KEY in "
-        "Streamlit Community Cloud → App settings → Secrets."
-    )
+    st.error("Add GROQ_API_KEY in Streamlit Community Cloud → App settings → Secrets.")
     st.stop()
 
+MODEL = st.secrets.get("GROQ_MODEL", "openai/gpt-oss-20b")
 client = Groq(api_key=api_key)
-MODEL = "openai/gpt-oss-20b"
 
+# Sidebar controls
+with st.sidebar:
+    st.header("Analysis Controls")
+    tickers_raw = st.text_input("Tickers (comma-separated)", value="BTC-USD, AAPL, NVDA")
+    period = st.selectbox("Lookback period", list(VALID_PERIODS), index=3)
+    if st.button("Clear chat memory"):
+        st.session_state.pop("chat_history", None)
+        st.rerun()
+    st.caption(f"Model: {MODEL}")
 
-# -----------------------------
-# Market-data tool
-# -----------------------------
-def get_market_price(symbol: str) -> dict:
-    """Return the latest available daily closing price for a Yahoo Finance ticker."""
-    symbol = symbol.strip().upper()
+tickers = [normalize_symbol(t) for t in tickers_raw.split(",") if normalize_symbol(t)][:6]
 
-    if not symbol or len(symbol) > 20:
-        return {"error": "Invalid ticker symbol."}
+# Deterministic quant dashboard (works even if Groq is rate-limited)
+if tickers:
+    rows = []
+    for sym in tickers:
+        hist = fetch_history(sym, period=period)
+        metrics = compute_metrics(hist, sym, period=period)
+        snap = fetch_asset_snapshot(sym)
+        if "error" not in metrics:
+            rows.append(
+                {
+                    "Ticker": sym,
+                    "Currency": snap.get("currency", "USD"),
+                    "Type": snap.get("quote_type", "N/A"),
+                    "Close": metrics["latest_close"],
+                    f"{period} Return %": metrics["total_return_pct"],
+                    "Ann. Vol %": metrics["ann_volatility_pct"],
+                    "Max DD %": metrics["max_drawdown_pct"],
+                    "Sharpe (Rf=0)": metrics["sharpe_approx_rf0"],
+                    "End Date": metrics["end_date"],
+                }
+            )
+    if rows:
+        st.subheader("Quantitative Snapshot")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    try:
-        ticker = yf.Ticker(symbol)
-        data = ticker.history(period="5d", interval="1d")
+        norm_df = build_normalized_frame(tickers, period=period)
+        if not norm_df.empty:
+            fig = px.line(
+                norm_df,
+                title=f"Normalized Performance (Base = 100, {period})",
+                labels={"value": "Indexed Value", "index": "Date", "variable": "Ticker"},
+            )
+            st.plotly_chart(fig, use_container_width=True)
 
-        if data.empty or "Close" not in data.columns:
-            return {"symbol": symbol, "error": "No market data available."}
+        corr_df = compute_correlation_matrix(tickers, period=period)
+        if not corr_df.empty:
+            with st.expander("Daily Return Correlation Matrix"):
+                st.dataframe(corr_df.round(2), use_container_width=True)
 
-        latest = data.iloc[-1]
-        close_price = float(latest["Close"])
-
-        if close_price != close_price:  # NaN check
-            return {"symbol": symbol, "error": "Price data was unavailable."}
-
-        date_value = data.index[-1]
-        date_text = str(date_value.date())
-
-        # Yahoo ticker metadata can be incomplete. This is a display hint only.
-        currency = "USD"
-        try:
-            currency = ticker.fast_info.get("currency") or "USD"
-        except Exception:
-            pass
-
-        return {
-            "symbol": symbol,
-            "price": round(close_price, 6),
-            "date": date_text,
-            "currency": currency,
-            "price_type": "latest available daily close",
-            "source": "Yahoo Finance via yfinance",
-        }
-
-    except Exception as exc:
-        return {
-            "symbol": symbol,
-            "error": f"Could not retrieve market data: {type(exc).__name__}",
-        }
-
-
-market_tools = [
+# Tool definitions for Groq
+TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "get_market_price",
-            "description": (
-                "Retrieve the latest available daily closing price for a stock "
-                "or cryptocurrency using its Yahoo Finance ticker symbol. "
-                "Examples: BTC-USD, ETH-USD, AAPL, NVDA, MSFT."
-            ),
+            "name": "get_asset_analytics",
+            "description": "Retrieve cached historical metrics (return, volatility, max drawdown, SMAs) and basic asset snapshot.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol": {
-                        "type": "string",
-                        "description": "Yahoo Finance ticker symbol, such as BTC-USD or AAPL.",
-                    }
+                    "symbol": {"type": "string", "description": "Ticker e.g. BTC-USD, AAPL"},
+                    "period": {"type": "string", "enum": list(VALID_PERIODS), "default": "1y"},
                 },
                 "required": ["symbol"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_pair_correlation",
+            "description": "Retrieve daily return correlation matrix across 2 to 6 tickers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbols": {"type": "array", "items": {"type": "string"}},
+                    "period": {"type": "string", "enum": list(VALID_PERIODS), "default": "1y"},
+                },
+                "required": ["symbols"],
+            },
+        },
+    },
 ]
 
 
-# -----------------------------
-# Tool-using agent loop
-# -----------------------------
-def run_financial_agent(question: str, max_iterations: int = 5) -> str:
-    messages = [
-        {
-            "role": "system",
-            "content": """
-You are Financial Research AI, a careful financial research assistant.
+def execute_tool(name: str, args: dict) -> dict:
+    if name == "get_asset_analytics":
+        sym = normalize_symbol(str(args.get("symbol", "")))
+        per = str(args.get("period", period))
+        hist = fetch_history(sym, period=per)
+        metrics = compute_metrics(hist, sym, period=per)
+        snap = fetch_asset_snapshot(sym)
+        return {"metrics": metrics, "snapshot": snap}
+    if name == "get_pair_correlation":
+        syms = [normalize_symbol(str(s)) for s in (args.get("symbols") or [])][:6]
+        per = str(args.get("period", period))
+        corr = compute_correlation_matrix(syms, period=per)
+        if corr.empty:
+            return {"error": "Not enough overlapping return history."}
+        return {"period": per, "correlation": corr.round(3).to_dict()}
+    return {"error": f"Unknown tool: {name}"}
 
-You can retrieve market prices with the get_market_price tool.
 
-Rules:
-- Use the tool for questions requiring stock or crypto prices.
-- Never invent or guess market prices.
-- Clearly state ticker symbols, currencies, and the data dates.
-- The tool returns the latest available daily close, not necessarily a live price.
-- If a tool returns an error, explain that the data could not be retrieved.
-- Compare assets when asked, but do not compare nominal prices as if they
-  indicate which asset is more valuable.
-- Explain relevant uncertainty and risks.
-- Do not promise returns or present personalized financial advice.
-- Use clear, beginner-friendly language.
-"""
-        },
-        {"role": "user", "content": question},
-    ]
+def run_agent(user_prompt: str, prior_turns: list[dict], max_iterations: int = 5) -> str:
+    system_msg = {
+        "role": "system",
+        "content": (
+            "You are Financial Research AI. Use tools for all metrics and comparisons. "
+            "Never invent prices, returns, or ratios. Explicitly mention currencies, "
+            "lookback periods, end dates, and asset-class differences (e.g., 24/7 crypto vs equities). "
+            "Keep educational tone; no personalized financial advice."
+        ),
+    }
+    # Keep last 6 messages to stay inside free-tier token budgets
+    messages = [system_msg] + prior_turns[-6:] + [{"role": "user", "content": user_prompt}]
 
     for _ in range(max_iterations):
-        response = client.chat.completions.create(
+        resp = client.chat.completions.create(
             model=MODEL,
             messages=messages,
-            tools=market_tools,
+            tools=TOOLS,
             tool_choice="auto",
-            max_completion_tokens=1800,
+            max_completion_tokens=1600,
         )
+        msg = resp.choices[0].message
+        if not msg.tool_calls:
+            return msg.content or "Empty response."
 
-        message = response.choices[0].message
-
-        if not message.tool_calls:
-            return message.content or "The model returned an empty answer."
-
-        messages.append(message.model_dump(exclude_none=True))
-
-        for tool_call in message.tool_calls:
-            tool_name = tool_call.function.name
-
+        messages.append(msg.model_dump(exclude_none=True))
+        for tc in msg.tool_calls:
             try:
-                arguments = json.loads(tool_call.function.arguments or "{}")
+                args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
-                arguments = {}
-
-            if tool_name == "get_market_price":
-                symbol = str(arguments.get("symbol", "")).upper()
-                result = get_market_price(symbol)
-            else:
-                result = {"error": f"Unknown tool: {tool_name}"}
-
+                args = {}
+            result = execute_tool(tc.function.name, args)
             messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": json.dumps(result),
-                }
+                {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)}
             )
-
-    return (
-        "The agent reached its tool-call limit before completing the answer. "
-        "Please simplify the question and try again."
-    )
+    return "Tool-call limit reached. Try a narrower question."
 
 
-# -----------------------------
-# User interface
-# -----------------------------
-with st.sidebar:
-    st.header("About")
-    st.write(
-        "Ask for market-price research on cryptocurrencies, stocks, "
-        "or comparisons between assets."
-    )
-    st.info(
-        "Data source: Yahoo Finance via yfinance. "
-        "Prices are the latest available daily close and may be delayed."
-    )
-    st.caption(f"AI model: {MODEL}")
-    st.caption("This tool is for educational research, not financial advice.")
+st.session_state.setdefault("chat_history", [])
 
-examples = [
-    "What is the latest available Bitcoin price in USD?",
-    "Compare the latest available prices of Bitcoin and Apple stock.",
-    "Compare Ethereum, Bitcoin, and NVIDIA using their latest available daily closes.",
-    "Explain the difference between a stock and a cryptocurrency.",
-]
+for turn in st.session_state["chat_history"]:
+    with st.chat_message(turn["role"]):
+        st.markdown(turn["content"])
 
-st.subheader("Ask your research question")
-selected_example = st.selectbox("Example questions", ["Choose an example…"] + examples)
+prompt = st.chat_input("Ask for risk, drawdown, correlation, or comparison analysis…")
+if prompt:
+    st.session_state["chat_history"].append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-question = st.text_area(
-    "Your question",
-    value="" if selected_example == "Choose an example…" else selected_example,
-    placeholder="For example: Compare BTC-USD and AAPL using their latest available daily closing prices.",
-    height=110,
-)
-
-generate = st.button("Generate research report", type="primary", use_container_width=True)
-
-if generate:
-    if not question.strip():
-        st.warning("Please enter a question.")
-    else:
-        with st.spinner("Researching market data and preparing your report…"):
+    with st.chat_message("assistant"):
+        with st.spinner("Running quantitative tools & drafting report…"):
             try:
-                report = run_financial_agent(question.strip())
-                st.subheader("Research report")
-                st.markdown(report)
-
-                st.download_button(
-                    label="Download report as Markdown",
-                    data=f"# Financial Research AI Report\n\nQuestion: {question.strip()}\n\n{report}\n",
-                    file_name="financial_research_report.md",
-                    mime="text/markdown",
-                )
+                answer = run_agent(prompt, st.session_state["chat_history"][:-1])
             except Exception as exc:
-                st.error(
-                    "The report could not be generated. "
-                    "Please try again. Error type: "
-                    f"{type(exc).__name__}"
+                answer = (
+                    f"LLM call failed (`{type(exc).__name__}`). "
+                    "The quantitative table and chart above remain valid; retry in a moment."
                 )
-                st.caption(
-                    "Check the app logs in Streamlit Community Cloud for details. "
-                    "Do not share your API key."
-                )
+        st.markdown(answer)
+    st.session_state["chat_history"].append({"role": "assistant", "content": answer})
+
+if st.session_state["chat_history"]:
+    md_export = "\n\n".join(
+        f"**{t['role'].title()}:** {t['content']}" for t in st.session_state["chat_history"]
+    )
+    st.download_button(
+        "Download conversation as Markdown",
+        data=f"# Financial Research AI Session\n\n{md_export}\n",
+        file_name="financial_research_session.md",
+        mime="text/markdown",
+    )
